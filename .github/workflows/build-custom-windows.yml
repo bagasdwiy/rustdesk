@@ -90,9 +90,12 @@ jobs:
         run: |
           flutter doctor -v
           flutter precache --windows
+          $flutterRoot = Split-Path -Parent (Split-Path -Parent (Get-Command flutter.bat).Source)
+          $engineTarget = Join-Path $flutterRoot "bin\cache\artifacts\engine\windows-x64-release"
+          Write-Host "Flutter engine target: $engineTarget"
           Invoke-WebRequest -Uri https://github.com/rustdesk/engine/releases/download/main/windows-x64-release.zip -OutFile windows-x64-release.zip
           Expand-Archive -Path windows-x64-release.zip -DestinationPath windows-x64-release -Force
-          Move-Item -Force windows-x64-release/* "C:/hostedtoolcache/windows/flutter/stable-${{ env.FLUTTER_VERSION }}-x64/bin/cache/artifacts/engine/windows-x64-release/"
+          Move-Item -Force -Path "windows-x64-release\*" -Destination $engineTarget
 
       - name: Apply RustDesk Flutter 3.24 dropdown patch
         shell: bash
