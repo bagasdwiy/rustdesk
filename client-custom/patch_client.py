@@ -182,6 +182,25 @@ pub fn get_effective_api_server() -> String {{
     }}
 }}
 
+fn extract_port(addr: &str) -> Option<i32> {{
+    let trimmed = addr.trim();
+    let port_str = if let Some(rest) = trimmed.strip_prefix('[') {{
+        rest.split("]:").nth(1)
+    }} else {{
+        trimmed.split(':').nth(1)
+    }};
+    port_str.and_then(|p| p.parse::<i32>().ok())
+}}
+
+fn effective_relay_endpoint(effective_rendezvous: &str) -> String {{
+    let host = strip_host_port(effective_rendezvous);
+    let relay_port = match extract_port(effective_rendezvous) {{
+        Some(p) if p > 0 => p + 1,
+        _ => RELAY_PORT,
+    }};
+    format!("{{host}}:{{relay_port}}")
+}}
+
 pub fn rewrite_relay_server(relay_server: String) -> String {{
     if PUBLIC_RENDEZVOUS_SERVER.is_empty()
         || PUBLIC_RENDEZVOUS_SERVER == LOCAL_RENDEZVOUS_SERVER
@@ -191,19 +210,13 @@ pub fn rewrite_relay_server(relay_server: String) -> String {{
     let effective = get_effective_rendezvous_server();
     let trimmed = relay_server.trim();
     if trimmed.is_empty() {{
-        return format!("{{}}:{{RELAY_PORT}}", strip_host_port(&effective));
+        return effective_relay_endpoint(&effective);
     }}
     let host = strip_host_port(trimmed);
     let local_host = strip_host_port(LOCAL_RENDEZVOUS_SERVER);
     let public_host = strip_host_port(PUBLIC_RENDEZVOUS_SERVER);
     if host.eq_ignore_ascii_case(local_host) || host.eq_ignore_ascii_case(public_host) {{
-        let port_part = if let Some(rest) = trimmed.strip_prefix('[') {{
-            rest.split("]:").nth(1)
-        }} else {{
-            trimmed.split(':').nth(1)
-        }};
-        let port = port_part.unwrap_or("21117");
-        return format!("{{}}:{{port}}", strip_host_port(&effective));
+        return effective_relay_endpoint(&effective);
     }}
     relay_server
 }}'''
@@ -508,6 +521,19 @@ def patch_windows_clipboard(win_clip_path: pathlib.Path) -> None:
     print(f"[patch_client] Patched {win_clip_path} (include folders in clipboard audit)")
 
 
+def derive_api_url(server_addr: str) -> str:
+    """Derive default API server URL (ID port - 2, or 21114 if no explicit port)."""
+    s = server_addr.strip()
+    if ":" in s and not s.endswith("]"):
+        host, port_str = s.rsplit(":", 1)
+        try:
+            api_port = int(port_str) - 2
+            return f"http://{host}:{api_port}"
+        except ValueError:
+            pass
+    return f"http://{s}:21114"
+
+
 def main() -> None:
     root = pathlib.Path(sys.argv[1] if len(sys.argv) > 1 else ".").resolve()
 
@@ -522,9 +548,9 @@ def main() -> None:
             "[patch_client] Environment variables RENDEZVOUS_SERVER and RS_PUB_KEY are required."
         )
     if not api_server:
-        api_server = f"http://{server_host}:21114"
+        api_server = derive_api_url(server_host)
     if public_server and not public_api:
-        public_api = f"http://{public_server}:21114"
+        public_api = derive_api_url(public_server)
 
     print(f"[patch_client] Target root   : {root}")
     print(f"[patch_client] Local server  : {server_host}")
