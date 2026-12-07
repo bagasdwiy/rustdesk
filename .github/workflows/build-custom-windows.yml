@@ -53,6 +53,8 @@ jobs:
           RENDEZVOUS_SERVER: ${{ secrets.RENDEZVOUS_SERVER }}
           RS_PUB_KEY: ${{ secrets.RS_PUB_KEY }}
           API_SERVER: ${{ secrets.API_SERVER }}
+          PUBLIC_RENDEZVOUS_SERVER: ${{ secrets.PUBLIC_RENDEZVOUS_SERVER }}
+          PUBLIC_API_SERVER: ${{ secrets.PUBLIC_API_SERVER }}
         run: |
           if ([string]::IsNullOrWhiteSpace($env:RENDEZVOUS_SERVER)) {
             throw "GitHub Secret RENDEZVOUS_SERVER belum diisi!"
@@ -63,13 +65,20 @@ jobs:
           if ([string]::IsNullOrWhiteSpace($env:API_SERVER)) {
             Write-Host "API_SERVER kosong, akan otomatis menggunakan http://$($env:RENDEZVOUS_SERVER):21114"
           }
+          if ([string]::IsNullOrWhiteSpace($env:PUBLIC_RENDEZVOUS_SERVER)) {
+            Write-Host "PUBLIC_RENDEZVOUS_SERVER kosong (fallback ke IP publik tidak diaktifkan)."
+          } elseif ([string]::IsNullOrWhiteSpace($env:PUBLIC_API_SERVER)) {
+            Write-Host "PUBLIC_API_SERVER kosong, akan otomatis menggunakan http://$($env:PUBLIC_RENDEZVOUS_SERVER):21114"
+          }
 
-      - name: Apply Custom Client Patches (Hardcode Server/Key, Hide Peer Tabs, Lock Network)
+      - name: Apply Custom Client Patches (Hardcode Server/Key, Local->Public Fallback, Hide Peer Tabs, Lock Network)
         shell: pwsh
         env:
           RENDEZVOUS_SERVER: ${{ secrets.RENDEZVOUS_SERVER }}
           RS_PUB_KEY: ${{ secrets.RS_PUB_KEY }}
           API_SERVER: ${{ secrets.API_SERVER }}
+          PUBLIC_RENDEZVOUS_SERVER: ${{ secrets.PUBLIC_RENDEZVOUS_SERVER }}
+          PUBLIC_API_SERVER: ${{ secrets.PUBLIC_API_SERVER }}
         run: |
           python3 ./client-custom/patch_client.py .
 
