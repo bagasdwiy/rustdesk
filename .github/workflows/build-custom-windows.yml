@@ -68,7 +68,7 @@ jobs:
           if ([string]::IsNullOrWhiteSpace($env:PUBLIC_RENDEZVOUS_SERVER)) {
             Write-Host "PUBLIC_RENDEZVOUS_SERVER kosong (fallback ke IP publik tidak diaktifkan)."
           } elseif ([string]::IsNullOrWhiteSpace($env:PUBLIC_API_SERVER)) {
-            Write-Host "PUBLIC_API_SERVER kosong, akan otomatis menggunakan http://$($env:PUBLIC_RENDEZVOUS_SERVER):21114"
+            Write-Host "PUBLIC_API_SERVER kosong, akan otomatis dihitung dari PUBLIC_RENDEZVOUS_SERVER (port - 2)."
           }
 
       - name: Apply Custom Client Patches (Hardcode Server/Key, Local->Public Fallback, Hide Peer Tabs, Lock Network)
