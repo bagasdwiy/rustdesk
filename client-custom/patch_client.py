@@ -75,8 +75,6 @@ pub const PUBLIC_API_SERVER: &str = "{rs_public_api}";
 
 lazy_static::lazy_static! {{
     static ref LOCAL_PROBE_CACHE: Mutex<Option<(bool, Instant)>> = Mutex::new(None);
-    static ref LOCAL_PROBE_RUNNING: std::sync::atomic::AtomicBool =
-        std::sync::atomic::AtomicBool::new(false);
 }}
 
 fn strip_host_port(addr: &str) -> &str {{
@@ -124,30 +122,11 @@ pub fn is_local_server_reachable() -> bool {{
     {{
         return true;
     }}
-    const CACHE_TTL: Duration = Duration::from_secs(15);
-    let cached = LOCAL_PROBE_CACHE.lock().ok().and_then(|g| *g);
-    if let Some((reachable, checked_at)) = cached {{
+    const CACHE_TTL: Duration = Duration::from_secs(10);
+    if let Some((reachable, checked_at)) = LOCAL_PROBE_CACHE.lock().ok().and_then(|g| *g) {{
         if checked_at.elapsed() < CACHE_TTL {{
             return reachable;
         }}
-        if LOCAL_PROBE_RUNNING
-            .compare_exchange(
-                false,
-                true,
-                std::sync::atomic::Ordering::SeqCst,
-                std::sync::atomic::Ordering::SeqCst,
-            )
-            .is_ok()
-        {{
-            std::thread::spawn(|| {{
-                let res = probe_local_server_now();
-                if let Ok(mut guard) = LOCAL_PROBE_CACHE.lock() {{
-                    *guard = Some((res, Instant::now()));
-                }}
-                LOCAL_PROBE_RUNNING.store(false, std::sync::atomic::Ordering::SeqCst);
-            }});
-        }}
-        return reachable;
     }}
     let res = probe_local_server_now();
     if let Ok(mut guard) = LOCAL_PROBE_CACHE.lock() {{
@@ -230,10 +209,19 @@ pub fn rewrite_relay_server(relay_server: String) -> String {{
     if n2 != 1:
         raise RuntimeError(f"[patch_client] Failed to patch RS_PUB_KEY in {config_path}")
 
-    # Bypass stale RustDesk2.toml cached rendezvous_server so roaming Local <-> Public switches immediately
+    # Force dynamic local/public fallback in Config::get_rendezvous_server(),
+    # ignoring any stale custom-rendezvous-server / rendezvous_server saved in old RustDesk2.toml
     src = replace_once(
         src,
-        """        if rendezvous_server.is_empty() {
+        """    pub fn get_rendezvous_server() -> String {
+        let mut rendezvous_server = EXE_RENDEZVOUS_SERVER.read().unwrap().clone();
+        if rendezvous_server.is_empty() {
+            rendezvous_server = Self::get_option("custom-rendezvous-server");
+        }
+        if rendezvous_server.is_empty() {
+            rendezvous_server = PROD_RENDEZVOUS_SERVER.read().unwrap().clone();
+        }
+        if rendezvous_server.is_empty() {
             rendezvous_server = CONFIG2.read().unwrap().rendezvous_server.clone();
         }
         if rendezvous_server.is_empty() {
@@ -241,19 +229,55 @@ pub fn rewrite_relay_server(relay_server: String) -> String {{
                 .drain(..)
                 .next()
                 .unwrap_or_default();
-        }""",
-        """        if rendezvous_server.is_empty() {
-            rendezvous_server = get_effective_rendezvous_server();
-        }""",
-        "Config::get_rendezvous_server dynamic local/public fallback",
+        }
+        if !rendezvous_server.contains(':') {
+            rendezvous_server = format!("{rendezvous_server}:{RENDEZVOUS_PORT}");
+        }
+        rendezvous_server
+    }""",
+        """    pub fn get_rendezvous_server() -> String {
+        let mut rendezvous_server = get_effective_rendezvous_server();
+        if !rendezvous_server.contains(':') {
+            rendezvous_server = format!("{rendezvous_server}:{RENDEZVOUS_PORT}");
+        }
+        rendezvous_server
+    }""",
+        "Config::get_rendezvous_server forced local/public fallback",
     )
 
-    # Return active effective server in Config::get_rendezvous_servers()
+    # Force active effective server in Config::get_rendezvous_servers(), ignoring old RustDesk2.toml
     src = replace_once(
         src,
-        "        return RENDEZVOUS_SERVERS.iter().map(|x| x.to_string()).collect();",
-        "        return vec![get_effective_rendezvous_server()];",
-        "Config::get_rendezvous_servers dynamic local/public fallback",
+        """    pub fn get_rendezvous_servers() -> Vec<String> {
+        let s = EXE_RENDEZVOUS_SERVER.read().unwrap().clone();
+        if !s.is_empty() {
+            return vec![s];
+        }
+        let s = Self::get_option("custom-rendezvous-server");
+        if !s.is_empty() {
+            return vec![s];
+        }
+        let s = PROD_RENDEZVOUS_SERVER.read().unwrap().clone();
+        if !s.is_empty() {
+            return vec![s];
+        }
+        let serial_obsolute = CONFIG2.read().unwrap().serial > SERIAL;
+        if serial_obsolute {
+            let ss: Vec<String> = Self::get_option("rendezvous-servers")
+                .split(',')
+                .filter(|x| x.contains('.'))
+                .map(|x| x.to_owned())
+                .collect();
+            if !ss.is_empty() {
+                return ss;
+            }
+        }
+        return RENDEZVOUS_SERVERS.iter().map(|x| x.to_string()).collect();
+    }""",
+        """    pub fn get_rendezvous_servers() -> Vec<String> {
+        vec![get_effective_rendezvous_server()]
+    }""",
+        "Config::get_rendezvous_servers forced local/public fallback",
     )
 
     config_path.write_text(src, encoding="utf-8")
@@ -263,26 +287,42 @@ pub fn rewrite_relay_server(relay_server: String) -> String {{
 def patch_common_rs(common_path: pathlib.Path) -> None:
     src = common_path.read_text(encoding="utf-8").replace("\r\n", "\n")
 
-    # 1. Force dynamic local/public fallback in get_custom_rendezvous_server
+    # 1. Force dynamic local/public fallback in get_custom_rendezvous_server (ignore stale RustDesk2.toml)
     src = replace_once(
         src,
-        """    if !config::PROD_RENDEZVOUS_SERVER.read().unwrap().is_empty() {
+        """pub fn get_custom_rendezvous_server(custom: String) -> String {
+    #[cfg(windows)]
+    if let Ok(lic) = crate::platform::windows::get_license_from_exe_name() {
+        if !lic.host.is_empty() {
+            return lic.host.clone();
+        }
+    }
+    if !custom.is_empty() {
+        return custom;
+    }
+    if !config::PROD_RENDEZVOUS_SERVER.read().unwrap().is_empty() {
         return config::PROD_RENDEZVOUS_SERVER.read().unwrap().clone();
     }
     "".to_owned()
 }""",
-        """    if !config::PROD_RENDEZVOUS_SERVER.read().unwrap().is_empty() {
-        return config::PROD_RENDEZVOUS_SERVER.read().unwrap().clone();
-    }
+        """pub fn get_custom_rendezvous_server(custom: String) -> String {
+    let _ = custom;
     config::get_effective_rendezvous_server()
 }""",
-        "get_custom_rendezvous_server fallback",
+        "get_custom_rendezvous_server forced fallback",
     )
 
-    # 2. Always return dynamic local/public internal API_SERVER whenever explicit api option is empty
+    # 2. Force dynamic local/public internal API_SERVER (ignore stale api-server in RustDesk2.toml)
     src = replace_once(
         src,
-        """    if !api.is_empty() {
+        """fn get_api_server_(api: String, custom: String) -> String {
+    #[cfg(windows)]
+    if let Ok(lic) = crate::platform::windows::get_license_from_exe_name() {
+        if !lic.api.is_empty() {
+            return lic.api.clone();
+        }
+    }
+    if !api.is_empty() {
         return api.to_owned();
     }
     let s0 = get_custom_rendezvous_server(custom);
@@ -301,13 +341,11 @@ def patch_common_rs(common_path: pathlib.Path) -> None:
     }
     "https://admin.rustdesk.com".to_owned()
 }""",
-        """    if !api.is_empty() {
-        return api.to_owned();
-    }
-    let _ = custom;
+        """fn get_api_server_(api: String, custom: String) -> String {
+    let _ = (api, custom);
     config::get_effective_api_server()
 }""",
-        "get_api_server_ hardcoded internal API_SERVER",
+        "get_api_server_ forced internal API_SERVER",
     )
 
     common_path.write_text(src, encoding="utf-8")
