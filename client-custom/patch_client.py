@@ -87,11 +87,67 @@ fn strip_host_port(addr: &str) -> &str {{
     trimmed.split(':').next().unwrap_or(trimmed)
 }}
 
+fn probe_local_http_health(api_url: &str, timeout: Duration) -> bool {{
+    let Some(rest) = api_url.strip_prefix("http://") else {{
+        return false;
+    }};
+    let authority = rest.split('/').next().unwrap_or("").trim();
+    if authority.is_empty() {{
+        return false;
+    }}
+    let target = if authority.contains(':') {{
+        authority.to_owned()
+    }} else {{
+        format!("{{authority}}:80")
+    }};
+    use std::net::{{TcpStream, ToSocketAddrs}};
+    let Ok(addrs) = target.to_socket_addrs() else {{
+        return false;
+    }};
+    for addr in addrs {{
+        if let Ok(mut stream) = TcpStream::connect_timeout(&addr, timeout) {{
+            let _ = stream.set_read_timeout(Some(timeout));
+            let _ = stream.set_write_timeout(Some(timeout));
+            let req = format!(
+                "GET /api/health HTTP/1.1\\r\\nHost: {{authority}}\\r\\nConnection: close\\r\\n\\r\\n"
+            );
+            if stream.write_all(req.as_bytes()).is_ok() {{
+                let mut buf = [0u8; 512];
+                let mut total = 0usize;
+                while total < buf.len() {{
+                    match stream.read(&mut buf[total..]) {{
+                        Ok(0) => break,
+                        Ok(n) => {{
+                            total += n;
+                            let resp = String::from_utf8_lossy(&buf[..total]);
+                            if (resp.starts_with("HTTP/1.1 200")
+                                || resp.starts_with("HTTP/1.0 200"))
+                                && resp.contains("\\"status\\":\\"ok\\"")
+                                && resp.contains("\\"database\\":")
+                            {{
+                                return true;
+                            }}
+                        }}
+                        Err(_) => break,
+                    }}
+                }}
+            }}
+        }}
+    }}
+    false
+}}
+
 fn probe_local_server_now() -> bool {{
     if PUBLIC_RENDEZVOUS_SERVER.is_empty()
         || PUBLIC_RENDEZVOUS_SERVER == LOCAL_RENDEZVOUS_SERVER
     {{
         return true;
+    }}
+    let timeout = Duration::from_millis(450);
+    // Verify genuine internal RustDesk Console via HTTP /api/health to prevent
+    // false positives from VPNs, transparent proxies, or foreign LANs reusing 192.168.101.55.
+    if LOCAL_API_SERVER.starts_with("http://") {{
+        return probe_local_http_health(LOCAL_API_SERVER, timeout);
     }}
     let target = if LOCAL_RENDEZVOUS_SERVER.contains(':') {{
         LOCAL_RENDEZVOUS_SERVER.to_owned()
@@ -99,7 +155,6 @@ fn probe_local_server_now() -> bool {{
         format!("{{LOCAL_RENDEZVOUS_SERVER}}:{{RENDEZVOUS_PORT}}")
     }};
     use std::net::{{TcpStream, ToSocketAddrs}};
-    let timeout = Duration::from_millis(450);
     if let Ok(addrs) = target.to_socket_addrs() {{
         for addr in addrs {{
             if TcpStream::connect_timeout(&addr, timeout).is_ok() {{
