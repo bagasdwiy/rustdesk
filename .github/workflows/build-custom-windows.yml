@@ -3,6 +3,10 @@ name: Build Custom RustDesk Windows Client
 on:
   workflow_dispatch:
     inputs:
+      client_version:
+        description: "Versi Custom Client (contoh: 1.5.6 — kosongkan untuk pakai default Cargo.toml)"
+        type: string
+        default: ""
       build_msi:
         description: "Build MSI installer in addition to portable EXE"
         type: boolean
@@ -13,14 +17,14 @@ env:
   LLVM_VERSION: "15.0.6"
   FLUTTER_VERSION: "3.24.5"
   VCPKG_COMMIT_ID: "9e593bb18ea69cc5095e012465dcd675a822ed0d"
-  VCPKG_BINARY_SOURCES: "clear;x-gha,readwrite"
+  VCPKG_BINARY_SOURCES: "clear"
   VERSION: "1.5.3-custom"
 
 jobs:
   generate-bridge:
     uses: ./.github/workflows/bridge.yml
     with:
-      use-cache: false
+      use-cache: true
 
   build-RustDeskTempTopMostWindow:
     uses: ./.github/workflows/third-party-RustDeskTempTopMostWindow.yml
@@ -68,24 +72,14 @@ jobs:
           if ([string]::IsNullOrWhiteSpace($env:PUBLIC_RENDEZVOUS_SERVER)) {
             Write-Host "PUBLIC_RENDEZVOUS_SERVER kosong (fallback ke IP publik tidak diaktifkan)."
           } elseif ([string]::IsNullOrWhiteSpace($env:PUBLIC_API_SERVER)) {
-            Write-Host "PUBLIC_API_SERVER kosong, akan otomatis dihitung dari PUBLIC_RENDEZVOUS_SERVER (port - 2)."
+            Write-Host "PUBLIC_API_SERVER kosong, akan otomatis menggunakan http://$($env:PUBLIC_RENDEZVOUS_SERVER):21114"
           }
-
-      - name: Apply Custom Client Patches (Hardcode Server/Key, Local->Public Fallback, Hide Peer Tabs, Lock Network)
-        shell: pwsh
-        env:
-          RENDEZVOUS_SERVER: ${{ secrets.RENDEZVOUS_SERVER }}
-          RS_PUB_KEY: ${{ secrets.RS_PUB_KEY }}
-          API_SERVER: ${{ secrets.API_SERVER }}
-          PUBLIC_RENDEZVOUS_SERVER: ${{ secrets.PUBLIC_RENDEZVOUS_SERVER }}
-          PUBLIC_API_SERVER: ${{ secrets.PUBLIC_API_SERVER }}
-        run: |
-          python3 ./client-custom/patch_client.py .
 
       - name: Install LLVM and Clang
         uses: KyleMayes/install-llvm-action@v2
         with:
           version: ${{ env.LLVM_VERSION }}
+          cached: true
 
       - name: Install Flutter 3.24.5 (x64, compatible with Win 7–11)
         uses: subosito/flutter-action@v2
@@ -93,18 +87,33 @@ jobs:
           channel: "stable"
           flutter-version: ${{ env.FLUTTER_VERSION }}
           architecture: x64
+          cache: true
+
+      - name: Cache Flutter pub packages
+        uses: actions/cache@v4
+        with:
+          path: ~/AppData/Local/Pub/Cache
+          key: pub-cache-${{ runner.os }}-${{ env.FLUTTER_VERSION }}-${{ hashFiles('flutter/pubspec.lock') }}
+          restore-keys: |
+            pub-cache-${{ runner.os }}-${{ env.FLUTTER_VERSION }}-
 
       - name: Replace engine with RustDesk custom Windows Flutter engine
         shell: pwsh
         run: |
-          flutter doctor -v
-          flutter precache --windows
           $flutterRoot = Split-Path -Parent (Split-Path -Parent (Get-Command flutter.bat).Source)
           $engineTarget = Join-Path $flutterRoot "bin\cache\artifacts\engine\windows-x64-release"
-          Write-Host "Flutter engine target: $engineTarget"
-          Invoke-WebRequest -Uri https://github.com/rustdesk/engine/releases/download/main/windows-x64-release.zip -OutFile windows-x64-release.zip
-          Expand-Archive -Path windows-x64-release.zip -DestinationPath windows-x64-release -Force
-          Move-Item -Force -Path "windows-x64-release\*" -Destination $engineTarget
+          $marker = Join-Path $engineTarget ".rustdesk-custom-engine"
+          if (Test-Path $marker) {
+            Write-Host "Custom Windows Flutter engine already restored from cache, skipping download."
+          } else {
+            flutter doctor -v
+            flutter precache --windows
+            Write-Host "Flutter engine target: $engineTarget"
+            Invoke-WebRequest -Uri https://github.com/rustdesk/engine/releases/download/main/windows-x64-release.zip -OutFile windows-x64-release.zip
+            Expand-Archive -Path windows-x64-release.zip -DestinationPath windows-x64-release -Force
+            Move-Item -Force -Path "windows-x64-release\*" -Destination $engineTarget
+            Set-Content -Path $marker -Value "installed"
+          }
 
       - name: Apply RustDesk Flutter 3.24 dropdown patch
         shell: bash
@@ -126,13 +135,39 @@ jobs:
           targets: x86_64-pc-windows-msvc
           components: "rustfmt"
 
+      - name: Cache Rust dependencies & build artifacts
+        uses: Swatinem/rust-cache@v2
+        with:
+          shared-key: "rustdesk-win-x64-v1"
+          cache-on-failure: true
+
+      - name: Apply Custom Client Patches (Hardcode Server/Key, Local->Public Fallback, Self-Hosted Auto-Update, Hide Peer Tabs, Lock Network)
+        shell: pwsh
+        env:
+          RENDEZVOUS_SERVER: ${{ secrets.RENDEZVOUS_SERVER }}
+          RS_PUB_KEY: ${{ secrets.RS_PUB_KEY }}
+          API_SERVER: ${{ secrets.API_SERVER }}
+          PUBLIC_RENDEZVOUS_SERVER: ${{ secrets.PUBLIC_RENDEZVOUS_SERVER }}
+          PUBLIC_API_SERVER: ${{ secrets.PUBLIC_API_SERVER }}
+          CLIENT_VERSION: ${{ inputs.client_version }}
+        run: |
+          python3 ./client-custom/patch_client.py .
+
       - name: Setup vcpkg
         uses: lukka/run-vcpkg@v11
         with:
           vcpkgDirectory: C:\vcpkg
           vcpkgGitCommitId: ${{ env.VCPKG_COMMIT_ID }}
 
+      - name: Cache vcpkg installed libraries
+        id: cache-vcpkg
+        uses: actions/cache@v4
+        with:
+          path: C:\vcpkg\installed
+          key: vcpkg-installed-${{ runner.os }}-${{ env.VCPKG_COMMIT_ID }}-${{ hashFiles('vcpkg.json') }}
+
       - name: Install vcpkg dependencies (x64-windows-static)
+        if: steps.cache-vcpkg.outputs.cache-hit != 'true'
         shell: bash
         env:
           VCPKG_DEFAULT_HOST_TRIPLET: x64-windows-static
